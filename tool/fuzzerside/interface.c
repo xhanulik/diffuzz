@@ -12,12 +12,19 @@
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
+#include <fcntl.h>
 
 #define FILE_READ_CHUNK 1024
 #define SHM_SIZE 65536
 #define SOCKET_READ_CHUNK 1024 // SHM_SIZE should be divisable by this
 
-#define SHM_ENV_VAR "__AFL_SHM_ID"
+/* AFL++ uses the same SysV shared memory env var as AFL 2.51b */
+#define SHM_ENV_VAR          "__AFL_SHM_ID"
+/* AFL++ POSIX/mmap shared memory (used on macOS / with USEMMAP builds) */
+#define SHM_FILE_PATH_ENV_VAR "__AFL_SHM_FILE_PATH"
+/* Total shared memory size: coverage map + 32 bytes for WCA cost metrics */
+#define SHM_TOTAL_SIZE (SHM_SIZE + 32)
 
 #define LOGFILE "/tmp/afl-wrapper.log"
 
@@ -68,7 +75,7 @@ void LOG(const char* format, ...) {
   va_end(args);
 }
 
-#define DIE(...) { LOG(__VA_ARGS__); if(!in_afl) shmdt(trace_bits); if(logfile != NULL) fclose(logfile); exit(1); }
+#define DIE(...) { LOG(__VA_ARGS__); if(logfile != NULL) fclose(logfile); exit(1); }
 #define LOG_AND_CLOSE(...) { LOG(__VA_ARGS__); if(logfile != NULL) fclose(logfile); }
 
 #ifdef VERBOSE
@@ -162,21 +169,39 @@ int main(int argc, char** argv) {
   }
 
   /* Preamble instrumentation */
-  char* shmname = getenv(SHM_ENV_VAR);
+  char* shmname     = getenv(SHM_ENV_VAR);          /* SysV shm (AFL / AFL++) */
+  char* shm_fpath   = getenv(SHM_FILE_PATH_ENV_VAR);/* POSIX shm  (AFL++ mmap)*/
   int status = 0;
   uint8_t kelinci_status = STATUS_SUCCESS;
-  if (shmname) {
+  if (shmname || shm_fpath) {
 
-    /* Running in AFL */
+    /* Running in AFL / AFL++ */
     in_afl = 1;
 
-    /* Set up shared memory region */
-    LOG("SHM_ID: %s\n", shmname);
-    key_t key = atoi(shmname);
+    if (shmname) {
+      /* SysV shared memory (default on Linux for both AFL and AFL++) */
+      LOG("SHM_ID: %s\n", shmname);
+      key_t key = atoi(shmname);
 
-    if ((trace_bits = shmat(key, 0, 0)) == (uint8_t*) -1) {
-      DIE("Failed to access shared memory 2\n");
+      if ((trace_bits = shmat(key, 0, 0)) == (uint8_t*) -1) {
+        DIE("Failed to access shared memory (sysv)\n");
+      }
+    } else {
+      /* POSIX/mmap shared memory (AFL++ with USEMMAP, e.g. macOS) */
+      LOG("SHM_FILE_PATH: %s\n", shm_fpath);
+      int shm_fd = shm_open(shm_fpath, O_RDWR, 0600);
+      if (shm_fd < 0) {
+        DIE("shm_open() failed for POSIX shm\n");
+      }
+      trace_bits = (uint8_t*)mmap(0, SHM_TOTAL_SIZE,
+                                   PROT_READ | PROT_WRITE,
+                                   MAP_SHARED, shm_fd, 0);
+      close(shm_fd);
+      if (trace_bits == MAP_FAILED) {
+        DIE("mmap() failed for POSIX shm\n");
+      }
     }
+
     LOGIFVERBOSE("Pointer: %p\n", trace_bits);
     LOG("Shared memory attached. Value at loc 3 = %d\n", trace_bits[3]);
 
@@ -222,8 +247,9 @@ int main(int argc, char** argv) {
     trace_bits[0]++;
 
   } else {
-    LOG("Not running within AFL. Shared memory and fork server not set up.\n");
-    trace_bits = (uint8_t*) malloc(SHM_SIZE+24+8); // +24 for resource results +8 for user defined cost
+    LOG("Not running within AFL/AFL++. Shared memory and fork server not set up.\n");
+    /* SHM_TOTAL_SIZE = SHM_SIZE + 32 (4 x 8-byte cost metrics) */
+    trace_bits = (uint8_t*) malloc(SHM_TOTAL_SIZE);
   }
 
   /* Done with initialization, now let's start the wrapper! */
@@ -398,7 +424,11 @@ cont: close(tcp_socket);
 
   /* Disconnect shared memory */
   if (in_afl) {
-    shmdt(trace_bits);
+    if (shmname) {
+      shmdt(trace_bits);
+    } else {
+      munmap(trace_bits, SHM_TOTAL_SIZE);
+    }
   }
 
   /* Terminate with CRASH signal if Java program terminated abnormally */

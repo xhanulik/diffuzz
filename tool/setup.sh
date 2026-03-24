@@ -3,18 +3,21 @@
 # chmod +x setup.sh
 # ./setup.sh
 #
+# Builds AFL++ (with DifFuzz/WCA cost-model patches), the Kelinci interface,
+# and the Kelinci instrumentor for Java bytecode.
+#
 
 trap "exit" INT
 
-# Build AFL.
-echo "Build AFL.."
-cd ./afl-2.51b-wca/
+# Build AFL++ (the DifFuzz-patched version).
+echo "Build AFL++.."
+cd ./AFLplusplus/
 make clean
-make -s
+make -j$(nproc) 2>&1 | tail -5
 cd ..
 echo ""
 
-# Build interface program.
+# Build interface program (Kelinci <-> AFL bridge).
 echo "Build interface program.."
 cd ./fuzzerside
 make clean
