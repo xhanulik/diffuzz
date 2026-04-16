@@ -1,0 +1,540 @@
+diff -ruN a/include/afl-fuzz.h b/include/afl-fuzz.h
+--- a/include/afl-fuzz.h	2026-04-08 09:48:10.186977600 +0200
++++ b/include/afl-fuzz.h	2026-04-08 09:31:58.541823700 +0200
+@@ -295,6 +295,8 @@
+       custom,                           /* Marker for custom mutators       */
+       stats_mutated;                    /* stats: # of mutations performed  */
+ 
++  u64 wca_score;                        /* DifFuzz: cost-based score        */
++
+   u32 tc_ref;                           /* Trace bytes ref count            */
+ 
+ #ifdef INTROSPECTION
+@@ -414,6 +416,31 @@
+ 
+ #define FAST_RESUME_VERSION 0x01000000
+ 
++/* DifFuzz/WCA: resource-based prioritization cost models
++ * Prioritization of costly paths added by Rody Kersten.
++ * Added user-defined cost model by Yannic Noller <nolleryc@gmail.com>.
++ * Ported to AFL++ for DifFuzz upgrade.
++ */
++enum {
++  /* 00 */ COST_MODEL_STANDARD,       /* No cost model, coverage only      */
++  /* 01 */ COST_MODEL_TIMING,         /* Runtime-based cost                */
++  /* 02 */ COST_MODEL_MEMORY,         /* Memory consumption-based cost     */
++  /* 03 */ COST_MODEL_INSTRUMENTATION,/* Bytecode instruction count cost   */
++  /* 04 */ COST_MODEL_USER_DEFINED    /* User-defined cost via Kelinci API */
++};
++
++/* DifFuzz/WCA: cost optimization strategy */
++enum {
++  /* 00 */ MAXIMIZE_COST,             /* Maximize cost (find worst case)   */
++  /* 01 */ MINIMIZE_COST              /* Minimize cost                     */
++};
++
++#define KEEP_MORE_COSTLY_PERC 100     /* Keep if >= X% of highscore        */
++#define KEEP_LESS_COSTLY_PERC 100     /* Keep if <= X% of lowscore         */
++/* WCA_EXTRA_SHM_SIZE is defined in config.h (32 bytes for 4 cost metrics) */
++#define WCA_COSTS_FILE_NAME   "path_costs.csv"
++#define WCA_COSTS_SEPARATOR   ';'
++
+ /* Python stuff */
+ #ifdef USE_PYTHON
+ 
+@@ -966,6 +993,14 @@
+   dynamic_shared_access_t
+       *ijon_shared_access;         /* IJON shared access for dynamic offset */
+ 
++  /* DifFuzz/WCA: cost model state */
++  int   wca_costmodel;                  /* Selected cost model              */
++  int   wca_coststrategy;              /* MAXIMIZE_COST or MINIMIZE_COST   */
++  u64   wca_highscore;                 /* Highest score observed so far    */
++  u64   wca_lowscore;                  /* Lowest score observed so far     */
++  u64   wca_total_cal_score;           /* Total calibration score          */
++  FILE *wca_costs_file;                /* path_costs.csv file handle       */
++
+ } afl_state_t;
+ 
+ struct custom_mutator {
+@@ -1391,6 +1426,12 @@
+ int    check_main_node_exists(afl_state_t *);
+ u32    select_next_queue_entry(afl_state_t *afl);
+ void   create_alias_table(afl_state_t *afl);
++/* DifFuzz/WCA: path_costs.csv helpers (implemented in afl-fuzz-init.c) */
++void wca_init_costs_file(afl_state_t *afl);
++void wca_append_resource_use(afl_state_t *afl, u8 *fname,
++                             u64 wca_time, u64 wca_memory,
++                             u64 wca_instr, u64 wca_user);
++
+ void   setup_dirs_fds(afl_state_t *);
+ void   setup_cmdline_file(afl_state_t *, char **);
+ void   setup_stdio_file(afl_state_t *);
+diff -ruN a/include/config.h b/include/config.h
+--- a/include/config.h	2026-04-08 09:48:10.190286900 +0200
++++ b/include/config.h	2026-04-08 09:31:58.654552700 +0200
+@@ -497,6 +497,10 @@
+ /* Do not change this unless you really know what you are doing. */
+ 
+ #define MAP_SIZE (1U << MAP_SIZE_POW2)
++
++/* DifFuzz/WCA: extra bytes after coverage map for cost metrics sent by Kelinci:
++   8 bytes runtime + 8 bytes max_heap + 8 bytes instr_cost + 8 bytes user_cost */
++#define WCA_EXTRA_SHM_SIZE 32
+ #if MAP_SIZE <= 2097152
+   #define MAP_INITIAL_SIZE (2 << 20)  // = 2097152
+ #else
+diff -ruN a/src/afl-fuzz-bitmap.c b/src/afl-fuzz-bitmap.c
+--- a/src/afl-fuzz-bitmap.c	2026-04-08 09:48:10.237985400 +0200
++++ b/src/afl-fuzz-bitmap.c	2026-04-08 09:31:59.947325100 +0200
+@@ -414,6 +414,34 @@
+ 
+   if (non_cov_incr) { strcat(ret, ",+noncov"); }
+ 
++  /* DifFuzz/WCA: tag new highscore/lowscore inputs so they are identifiable */
++  if (afl->wca_costmodel != COST_MODEL_STANDARD) {
++
++    u64 wca_time, wca_memory, wca_instr, wca_user, cur_metric = 0;
++    memcpy(&wca_time,   afl->fsrv.trace_bits + afl->fsrv.map_size,      8);
++    memcpy(&wca_memory, afl->fsrv.trace_bits + afl->fsrv.map_size +  8, 8);
++    memcpy(&wca_instr,  afl->fsrv.trace_bits + afl->fsrv.map_size + 16, 8);
++    memcpy(&wca_user,   afl->fsrv.trace_bits + afl->fsrv.map_size + 24, 8);
++
++    switch (afl->wca_costmodel) {
++      case COST_MODEL_TIMING:         cur_metric = wca_time;   break;
++      case COST_MODEL_MEMORY:         cur_metric = wca_memory; break;
++      case COST_MODEL_INSTRUMENTATION:cur_metric = wca_instr;  break;
++      case COST_MODEL_USER_DEFINED:   cur_metric = wca_user;   break;
++      default: break;
++    }
++
++    if (afl->wca_coststrategy == MAXIMIZE_COST &&
++        cur_metric > (afl->wca_highscore * KEEP_MORE_COSTLY_PERC) / 100) {
++      strcat(ret, ",highscore");
++    } else if (afl->wca_coststrategy == MINIMIZE_COST &&
++               afl->wca_lowscore != (u64)-1 &&
++               cur_metric < (afl->wca_lowscore * KEEP_LESS_COSTLY_PERC) / 100) {
++      strcat(ret, ",lowscore");
++    }
++
++  }
++
+   if (unlikely(strlen(ret) >= max_description_len))
+     FATAL("describe string is too long");
+ 
+@@ -678,7 +706,43 @@
+        future fuzzing, etc. */
+     calculate_new_bits_if_necessary(afl, &new_bits, &bits_counted, &classified);
+ 
+-    if (likely(!new_bits)) {
++    /* DifFuzz/WCA: check cost-based interest independently of coverage */
++    u8 wca_new_score = 0;
++    if (afl->wca_costmodel != COST_MODEL_STANDARD) {
++
++      u64 wca_time, wca_memory, wca_instr, wca_user;
++      memcpy(&wca_time,   afl->fsrv.trace_bits + afl->fsrv.map_size,      8);
++      memcpy(&wca_memory, afl->fsrv.trace_bits + afl->fsrv.map_size +  8, 8);
++      memcpy(&wca_instr,  afl->fsrv.trace_bits + afl->fsrv.map_size + 16, 8);
++      memcpy(&wca_user,   afl->fsrv.trace_bits + afl->fsrv.map_size + 24, 8);
++
++      u64 cur_metric = 0;
++      switch (afl->wca_costmodel) {
++        case COST_MODEL_TIMING:         cur_metric = wca_time;   break;
++        case COST_MODEL_MEMORY:         cur_metric = wca_memory; break;
++        case COST_MODEL_INSTRUMENTATION:cur_metric = wca_instr;  break;
++        case COST_MODEL_USER_DEFINED:   cur_metric = wca_user;   break;
++        default: break;
++      }
++
++      if (afl->wca_coststrategy == MAXIMIZE_COST) {
++        if (cur_metric > (afl->wca_highscore * KEEP_MORE_COSTLY_PERC) / 100)
++          wca_new_score = 1;
++      } else {
++        if (afl->wca_lowscore != (u64)-1 &&
++            cur_metric < (afl->wca_lowscore * KEEP_LESS_COSTLY_PERC) / 100)
++          wca_new_score = 1;
++      }
++
++      /* Update highscore/lowscore regardless of whether we keep the input */
++      if (cur_metric > afl->wca_highscore)
++        afl->wca_highscore = cur_metric;
++      if (cur_metric > 0 && cur_metric < afl->wca_lowscore)
++        afl->wca_lowscore = cur_metric;
++
++    }
++
++    if (likely(!new_bits) && !wca_new_score) {
+ 
+       if (san_fault == FSRV_RUN_OK) {
+ 
+@@ -787,10 +851,11 @@
+ 
+     afl->queue_top->exec_cksum = cksum;
+ 
+-    if (new_bits == 2) {
++    /* DifFuzz/WCA: treat new cost highscore as equivalent to new coverage */
++    if (new_bits == 2 || wca_new_score) {
+ 
+       afl->queue_top->has_new_cov = 1;
+-      ++afl->queued_with_cov;
++      if (new_bits == 2) { ++afl->queued_with_cov; }
+ 
+     }
+ 
+diff -ruN a/src/afl-fuzz-init.c b/src/afl-fuzz-init.c
+--- a/src/afl-fuzz-init.c	2026-04-08 09:48:10.241557400 +0200
++++ b/src/afl-fuzz-init.c	2026-04-08 09:32:00.010408500 +0200
+@@ -3451,3 +3451,42 @@
+ 
+ }
+ 
++/* =========================================================================
++   DifFuzz/WCA: path_costs.csv helpers
++   Ported from afl-2.51b-wca by Rody Kersten & Yannic Noller.
++   ========================================================================= */
++
++/* Open (or truncate) the path_costs.csv file in the AFL++ output directory. */
++void wca_init_costs_file(afl_state_t *afl) {
++
++  u8 *path = alloc_printf("%s/%s", afl->out_dir, WCA_COSTS_FILE_NAME);
++  afl->wca_costs_file = fopen((char *)path, "wb");
++  if (!afl->wca_costs_file) {
++    FATAL("DifFuzz/WCA: failed to open costs file '%s'", path);
++  }
++  fprintf(afl->wca_costs_file,
++          "Input file%c Time%c Memory%c Instr.%c User-Defined\n",
++          WCA_COSTS_SEPARATOR, WCA_COSTS_SEPARATOR,
++          WCA_COSTS_SEPARATOR, WCA_COSTS_SEPARATOR);
++  fflush(afl->wca_costs_file);
++  ck_free(path);
++
++}
++
++/* Append one row to path_costs.csv. */
++void wca_append_resource_use(afl_state_t *afl, u8 *fname,
++                             u64 wca_time, u64 wca_memory,
++                             u64 wca_instr, u64 wca_user) {
++
++  if (!afl->wca_costs_file) { return; }
++  fprintf(afl->wca_costs_file,
++          "%s%c %llu%c %llu%c %llu%c %llu\n",
++          fname,
++          WCA_COSTS_SEPARATOR, (unsigned long long)wca_time,
++          WCA_COSTS_SEPARATOR, (unsigned long long)wca_memory,
++          WCA_COSTS_SEPARATOR, (unsigned long long)wca_instr,
++          WCA_COSTS_SEPARATOR, (unsigned long long)wca_user);
++  fflush(afl->wca_costs_file);
++
++}
++
+diff -ruN a/src/afl-fuzz-queue.c b/src/afl-fuzz-queue.c
+--- a/src/afl-fuzz-queue.c	2026-04-08 09:48:10.242555000 +0200
++++ b/src/afl-fuzz-queue.c	2026-04-08 09:32:00.073117200 +0200
+@@ -891,9 +891,18 @@
+ 
+           }
+ 
+-          if (likely(fuzz_p2 > top_rated_fuzz_p2)) { continue; }
++          /* DifFuzz/WCA: when using a cost model, prefer higher-scoring entries
++             over the standard speed*size factor. */
++          if (afl->wca_costmodel != COST_MODEL_STANDARD) {
+ 
+-          if (likely(fav_factor > top_rated_fav_factor)) { continue; }
++            if (q->wca_score <= afl->top_rated[i]->wca_score) { continue; }
++
++          } else {
++
++            if (likely(fuzz_p2 > top_rated_fuzz_p2)) { continue; }
++            if (likely(fav_factor > top_rated_fav_factor)) { continue; }
++
++          }
+ 
+           /* Looks like we're going to win. Decrease ref count for the
+              previous winner, discard its afl->fsrv.trace_bits[] if necessary.
+@@ -997,6 +1006,54 @@
+ 
+           }
+ 
++        }
++
++      }
++
++    }
++
++  }
++
++  /* DifFuzz/WCA: additionally favor the top-3 highest scorers so they always
++     receive fuzzing air time, even if they don't cover new bitmap edges. */
++  if (afl->wca_costmodel != COST_MODEL_STANDARD) {
++
++    u64 top1 = 0, top2 = 0, top3 = 0;
++
++    for (i = 0; i < afl->queued_items; i++) {
++
++      u64 sc = afl->queue_buf[i]->wca_score;
++
++      if (sc > top1) {
++        top3 = top2; top2 = top1; top1 = sc;
++      } else if (sc > top2) {
++        top3 = top2; top2 = sc;
++      } else if (sc > top3) {
++        top3 = sc;
++      }
++
++    }
++
++    for (i = 0; i < afl->queued_items; i++) {
++
++      if (!afl->queue_buf[i]->disabled &&
++          afl->queue_buf[i]->wca_score >= top3 &&
++          afl->queue_buf[i]->wca_score > 0 &&
++          !afl->queue_buf[i]->favored) {
++
++        afl->queue_buf[i]->favored = 1;
++        ++afl->queued_favored;
++
++        if (!afl->queue_buf[i]->was_fuzzed) {
++
++          ++afl->pending_favored;
++          if (unlikely(afl->smallest_favored < 0 ||
++                       afl->smallest_favored > (s64)afl->queue_buf[i]->id)) {
++
++            afl->smallest_favored = (s64)afl->queue_buf[i]->id;
++
++          }
++
+         }
+ 
+       }
+diff -ruN a/src/afl-fuzz-run.c b/src/afl-fuzz-run.c
+--- a/src/afl-fuzz-run.c	2026-04-08 09:48:10.243673500 +0200
++++ b/src/afl-fuzz-run.c	2026-04-08 09:32:00.092917600 +0200
+@@ -701,6 +701,36 @@
+ 
+   update_bitmap_score(afl, q, true);
+ 
++  /* DifFuzz/WCA: read cost metrics written by the Kelinci interface at
++     offsets [map_size], [map_size+8], [map_size+16], [map_size+24] */
++  if (afl->wca_costmodel != COST_MODEL_STANDARD) {
++
++    u64 wca_time, wca_memory, wca_instr, wca_user;
++    memcpy(&wca_time,   afl->fsrv.trace_bits + afl->fsrv.map_size,      8);
++    memcpy(&wca_memory, afl->fsrv.trace_bits + afl->fsrv.map_size +  8, 8);
++    memcpy(&wca_instr,  afl->fsrv.trace_bits + afl->fsrv.map_size + 16, 8);
++    memcpy(&wca_user,   afl->fsrv.trace_bits + afl->fsrv.map_size + 24, 8);
++
++    switch (afl->wca_costmodel) {
++      case COST_MODEL_TIMING:         q->wca_score = wca_time;   break;
++      case COST_MODEL_MEMORY:         q->wca_score = wca_memory; break;
++      case COST_MODEL_INSTRUMENTATION:q->wca_score = wca_instr;  break;
++      case COST_MODEL_USER_DEFINED:   q->wca_score = wca_user;   break;
++      default:                        q->wca_score = 0;           break;
++    }
++
++    afl->wca_total_cal_score += q->wca_score;
++
++    if (q->wca_score > afl->wca_highscore)
++      afl->wca_highscore = q->wca_score;
++    if (q->wca_score > 0 && q->wca_score < afl->wca_lowscore)
++      afl->wca_lowscore = q->wca_score;
++
++    wca_append_resource_use(afl, q->fname,
++                            wca_time, wca_memory, wca_instr, wca_user);
++
++  }
++
+   /* If this case didn't result in new output from the instrumentation, tell
+      parent. This is a non-critical problem, but something to warn the user
+      about. */
+diff -ruN a/src/afl-fuzz-state.c b/src/afl-fuzz-state.c
+--- a/src/afl-fuzz-state.c	2026-04-08 09:48:10.244980100 +0200
++++ b/src/afl-fuzz-state.c	2026-04-08 09:32:00.124634500 +0200
+@@ -132,6 +132,14 @@
+   afl->ijon_input_len = 0;
+   afl->is_doing_ijon = 0;
+ 
++  /* DifFuzz/WCA: default to instrumentation cost model, maximize strategy */
++  afl->wca_costmodel    = COST_MODEL_INSTRUMENTATION;
++  afl->wca_coststrategy = MAXIMIZE_COST;
++  afl->wca_highscore    = 0;
++  afl->wca_lowscore     = (u64)-1;
++  afl->wca_total_cal_score = 0;
++  afl->wca_costs_file   = NULL;
++
+   afl->perm = DEFAULT_PERMISSION;
+   afl->dir_perm = DEFAULT_DIRS_PERMISSION;
+ 
+diff -ruN a/src/afl-fuzz.c b/src/afl-fuzz.c
+--- a/src/afl-fuzz.c	2026-04-08 09:48:10.247489800 +0200
++++ b/src/afl-fuzz.c	2026-04-08 09:32:00.160479100 +0200
+@@ -287,6 +287,15 @@
+       "                   can be specified multiple times.\n"
+       "                   Read docs/SAND.md for details.\n\n"
+ 
++      "DifFuzz/WCA (Kelinci side-channel fuzzing):\n"
++      "  -k model      - cost model: time, memory, instrumentation, userdefined,"
++      " nocost\n"
++      "                  (default: instrumentation)\n"
++      "  -j strategy   - cost strategy: max (maximize) or min (minimize)\n"
++      "                  (default: max)\n"
++      "                  Requires Kelinci server (../../tool/fuzzerside/interface"
++      " @@)\n\n"
++
+       "Test settings:\n"
+       "  -s seed       - use a fixed seed for the RNG\n"
+       "  -V seconds    - fuzz for a specified time then terminate (fuzz time "
+@@ -718,7 +727,7 @@
+   // still available: HjJkqrv
+   while ((opt = getopt(
+               argc, argv,
+-              "+a:Ab:B:c:CdDe:E:f:F:g:G:hi:I:K:l:L:m:M:nNo:Op:P:QRs:S:t:T:"
++              "+a:Ab:B:c:CdDe:E:f:F:g:G:hi:I:j:k:K:l:L:m:M:nNo:Op:P:QRs:S:t:T:"
+               "uUV:w:WXx:YzZ")) > 0) {
+ 
+     switch (opt) {
+@@ -1615,6 +1624,43 @@
+ 
+   #endif
+ 
++      /* DifFuzz/WCA: -k <cost_model> selects which cost metric to maximize/minimize.
++         Note: -c is taken by AFL++ for cmplog, so we use -k (Kelinci). */
++      case 'k':
++
++        if (optarg && !strcmp(optarg, "time"))
++          afl->wca_costmodel = COST_MODEL_TIMING;
++        else if (optarg && !strcmp(optarg, "memory"))
++          afl->wca_costmodel = COST_MODEL_MEMORY;
++        else if (optarg && !strcmp(optarg, "instrumentation"))
++          afl->wca_costmodel = COST_MODEL_INSTRUMENTATION;
++        else if (optarg && !strcmp(optarg, "userdefined"))
++          afl->wca_costmodel = COST_MODEL_USER_DEFINED;
++        else if (optarg && !strcmp(optarg, "nocost"))
++          afl->wca_costmodel = COST_MODEL_STANDARD;
++        else if (optarg)
++          FATAL("Unknown cost model '%s'. Use: time, memory, instrumentation, "
++                "userdefined, nocost", optarg);
++        else
++          FATAL("Cost model name expected after -k");
++
++        break;
++
++      /* DifFuzz/WCA: -j <strategy> sets maximize or minimize optimization.
++         Note: -s is taken by AFL++ for seed, so we use -j. */
++      case 'j':
++
++        if (optarg && !strcmp(optarg, "max"))
++          afl->wca_coststrategy = MAXIMIZE_COST;
++        else if (optarg && !strcmp(optarg, "min"))
++          afl->wca_coststrategy = MINIMIZE_COST;
++        else if (optarg)
++          FATAL("Unknown cost strategy '%s'. Use: max, min", optarg);
++        else
++          FATAL("Cost strategy expected after -j");
++
++        break;
++
+       default:
+         if (!show_help) { show_help = 1; }
+ 
+@@ -1669,6 +1715,29 @@
+ 
+   if (afl->fsrv.mem_limit && afl->shm.cmplog_mode) afl->fsrv.mem_limit += 260;
+ 
++  /* DifFuzz/WCA: print selected cost model and initialize sentinel values */
++  if (afl->wca_costmodel == COST_MODEL_TIMING)
++    OKF("[WCA] Using timing cost model");
++  else if (afl->wca_costmodel == COST_MODEL_MEMORY)
++    OKF("[WCA] Using memory cost model");
++  else if (afl->wca_costmodel == COST_MODEL_INSTRUMENTATION)
++    OKF("[WCA] Using instrumentation cost model");
++  else if (afl->wca_costmodel == COST_MODEL_USER_DEFINED)
++    OKF("[WCA] Using user-defined cost model");
++  else
++    OKF("[WCA] No cost model active (coverage-only mode)");
++
++  if (afl->wca_costmodel != COST_MODEL_STANDARD) {
++    if (afl->wca_coststrategy == MAXIMIZE_COST)
++      OKF("[WCA] Optimization strategy: MAXIMIZE cost");
++    else
++      OKF("[WCA] Optimization strategy: MINIMIZE cost");
++
++    /* Sentinel: highscore starts at 0, lowscore at max u64 */
++    afl->wca_highscore = 0;
++    afl->wca_lowscore  = (u64)-1;
++  }
++
+   OKF("AFL++ is maintained by Marc \"van Hauser\" Heuse, Dominik Maier, Andrea "
+       "Fioraldi and Heiko \"hexcoder\" Eißfeldt");
+   OKF("AFL++ is open source, get it at "
+@@ -2206,6 +2275,11 @@
+ 
+   setup_dirs_fds(afl);
+ 
++  /* DifFuzz/WCA: open path_costs.csv in the output directory */
++  if (afl->wca_costmodel != COST_MODEL_STANDARD) {
++    wca_init_costs_file(afl);
++  }
++
+   #ifdef HAVE_AFFINITY
+   bind_to_free_cpu(afl);
+   #endif                                                   /* HAVE_AFFINITY */
+diff -ruN a/src/afl-sharedmem.c b/src/afl-sharedmem.c
+--- a/src/afl-sharedmem.c	2026-04-08 09:48:10.247489800 +0200
++++ b/src/afl-sharedmem.c	2026-04-08 09:32:00.216601400 +0200
+@@ -212,8 +212,10 @@
+ 
+   if (shm->g_shm_fd == -1) { PFATAL("shm_open() failed"); }
+ 
+-  /* configure the size of the shared memory segment */
+-  if (ftruncate(shm->g_shm_fd, map_size)) {
++  /* configure the size of the shared memory segment.
++     DifFuzz/WCA: allocate WCA_EXTRA_SHM_SIZE extra bytes for cost metrics. */
++  size_t alloc_size = map_size + WCA_EXTRA_SHM_SIZE;
++  if (ftruncate(shm->g_shm_fd, alloc_size)) {
+ 
+     PFATAL("setup_shm(): ftruncate() failed");
+ 
+@@ -221,7 +223,7 @@
+ 
+   /* map the shared memory segment to the address space of the process */
+   shm->map =
+-      mmap(0, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm->g_shm_fd, 0);
++      mmap(0, alloc_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm->g_shm_fd, 0);
+   if (shm->map == MAP_FAILED) {
+ 
+     close(shm->g_shm_fd);
+@@ -294,9 +296,16 @@
+   struct shmid_ds shmid_ds;
+ 
+   // for qemu+unicorn we have to increase by 8 to account for potential
+-  // compcov map overwrite
++  // compcov map overwrite.
++  // DifFuzz/WCA: additionally allocate WCA_EXTRA_SHM_SIZE (32) bytes beyond the
++  // coverage map for 4 cost metrics written by the Kelinci interface:
++  //   [map_size+0 .. +7]  runtime (8 bytes)
++  //   [map_size+8 .. +15] max_heap (8 bytes)
++  //   [map_size+16..+23]  instr_cost (8 bytes)
++  //   [map_size+24..+31]  user_defined_cost (8 bytes)
+   shm->shm_id =
+-      shmget(IPC_PRIVATE, map_size == MAP_SIZE ? map_size + 8 : map_size,
++      shmget(IPC_PRIVATE,
++             map_size == MAP_SIZE ? map_size + WCA_EXTRA_SHM_SIZE : map_size,
+              IPC_CREAT | IPC_EXCL | permission);
+   if (shm->shm_id < 0) {
+ 
+--- a/custom_mutators/honggfuzz/libhfcommon/log.h	2026-04-08 09:48:10.010910700 +0200
++++ b/custom_mutators/honggfuzz/libhfcommon/log.h	2026-04-08 09:31:53.313414500 +0200
+@@ -1 +1,3 @@
+-common.h
+\ No newline at end of file
++#ifndef LOG_E
++  #define LOG_E LOG_F
++#endif
+--- a/custom_mutators/honggfuzz/libhfcommon/util.h	2026-04-08 09:48:10.010910700 +0200
++++ b/custom_mutators/honggfuzz/libhfcommon/util.h	2026-04-08 09:31:53.313414500 +0200
+@@ -1 +1,3 @@
+-common.h
+\ No newline at end of file
++#ifndef LOG_E
++  #define LOG_E LOG_F
++#endif
