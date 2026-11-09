@@ -64,11 +64,13 @@ void LOG(const char* format, ...) {
     vprintf(format, args);
 #endif
 #ifdef OUTPUT_FILE
-    char message[150], *ptr = message;
-    ptr += sprintf(message, "[%d] ", getpid());
+    /* bounded: a message with a long path (AFL's .cur_input deep in a run directory)
+       overflowed the former 150-byte buffer and smashed the stack */
+    char message[4096];
+    int n = snprintf(message, sizeof message, "[%d] ", getpid());
 
     va_start(args, format);
-    vsprintf(ptr, format, args);
+    vsnprintf(message + n, sizeof message - n, format, args);
     fprintf(logfile, "%s", message);
 //    vfprintf(logfile, format, args);
 #endif
