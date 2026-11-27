@@ -14,9 +14,9 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.util.Arrays;
-import java.util.Queue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -34,7 +34,9 @@ import java.util.concurrent.TimeoutException;
 public class Kelinci {
 
     private static final int maxQueue = 10;
-    private static Queue<FuzzRequest> requestQueue = new ConcurrentLinkedQueue<>();
+    // bounded and blocking: the handler thread waits on take() instead of polling with a 100 ms sleep
+    // (the sleep capped a campaign at ~7 executions per second)
+    private static BlockingQueue<FuzzRequest> requestQueue = new LinkedBlockingQueue<>(maxQueue);
 
     public static final byte STATUS_SUCCESS = 0;
     public static final byte STATUS_TIMEOUT = 1;
@@ -46,6 +48,9 @@ public class Kelinci {
     public static final long DEFAULT_TIMEOUT = 300000L; // in milliseconds
     private static long timeout;
     
+    public static final int DEFAULT_GC_RUNS = 3;
+    private static int gcRuns;
+
     public static final int DEFAULT_VERBOSITY = 2;
     private static int verbosity;
     
@@ -92,8 +97,8 @@ public class Kelinci {
                     System.out.println("Connection established.");
 
                 boolean status = false;
-                if (requestQueue.size() < maxQueue) {
-                    status = requestQueue.offer(new FuzzRequest(s));
+                {
+                    status = requestQueue.offer(new FuzzRequest(s));   // false when full
                     if (verbosity > 1)
                         System.out.println("Request added to queue: " + status);
                 } 
@@ -136,10 +141,10 @@ public class Kelinci {
             }
         }
         
-        // force garbage collect
-        System.gc();
-        System.gc();
-        System.gc();
+        // force garbage collection for a stable max-heap measurement (-gc N, default 3);
+        // three full GCs take ~140 ms on a jCardSim heap, so -gc 0 when the heap cost is unused
+        for (int i = 0; i < gcRuns; i++)
+            System.gc();
         
         long pre = System.nanoTime();
         try {
@@ -215,7 +220,7 @@ public class Kelinci {
         
         while (true) {
             try {
-                FuzzRequest request = requestQueue.poll();
+                FuzzRequest request = requestQueue.take();
                 if (request != null) {
                     if (verbosity > 1)
                         System.out.println("Handling request 1 of " + (requestQueue.size()+1));
@@ -359,7 +364,8 @@ public class Kelinci {
                     Mem.appendLong(1, max_heap);
                     Mem.appendLong(2, Mem.instrCost);
                     Mem.appendLong(3, userDefinedCost);
-                    Mem.printtest();
+                    if (verbosity > 1)
+                        Mem.printtest();
 
                     // send back block of data
                     os.write(Mem.mem, 0, Mem.mem.length);
@@ -395,13 +401,14 @@ public class Kelinci {
          * grab -port option and store command-line parameters for fuzzing runs.
          */
         if (args.length < 1) {
-            System.err.println("Usage: java edu.cmu.sv.kelinci.Kelinci [-v N] [-p N] [-t N] package.ExampleMain <args>");
+            System.err.println("Usage: java edu.cmu.sv.kelinci.Kelinci [-v N] [-p N] [-t N] [-gc N] package.ExampleMain <args>");
             return;
         }
 
         port = DEFAULT_PORT;
         timeout = DEFAULT_TIMEOUT;
         verbosity = DEFAULT_VERBOSITY;
+        gcRuns = DEFAULT_GC_RUNS;
         
         int curArg = 0;
         while (args.length > curArg) {
@@ -410,6 +417,9 @@ public class Kelinci {
                 curArg += 2;
             } else if (args[curArg].equals("-v") || args[curArg].equals("-verbosity")) {
                 verbosity = Integer.parseInt(args[curArg+1]);
+                curArg += 2;
+            } else if (args[curArg].equals("-gc")) {
+                gcRuns = Integer.parseInt(args[curArg+1]);
                 curArg += 2;
             } else if (args[curArg].equals("-t") || args[curArg].equals("-timeout")) {
                 timeout = Long.parseLong(args[curArg+1]);
